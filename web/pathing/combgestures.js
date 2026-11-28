@@ -185,58 +185,78 @@ export function installGestures(app, active) {
     ]
   }
 
-  // Snap the in-flight preview like the Vue session would: pin hover snaps to the
-  // pin when compatible, node hover snaps to the first compatible slot (free ones
-  // preferred), otherwise the preview simply follows the pointer -- which is also
-  // what keeps it moving over node DOM. elementsFromPoint, not e.target: core
-  // captures the pointer on the canvas element, so targets lie during its drags.
-  const driveSnap = (e) => {
+  // One resolver for the in-flight snap AND the pull release, so the preview can
+  // never disagree with the drop. Nearest compatible pin within 20px wins (exact
+  // aim; an occupied pin may be replaced). Otherwise, over a node, that node's
+  // compatible slot nearest the pointer -- free preferred, occupied only as the
+  // replace fallback. The old "first compatible, free preferred" pick snapped the
+  // preview -- and core's findInputByType the drop -- to the TOPMOST free input no
+  // matter which row the pointer aimed at (user report: comb out-pin drags).
+  // elementsFromPoint, not e.target: core captures the pointer on the canvas, so
+  // targets lie during its drags.
+  const pullTarget = (e, global) => {
     const lc = app.canvas?.linkConnector
-    if (!lc?.isConnecting || !lc.renderLinks?.length) return
     const g = activeGraph(app)
-    const to = lc.state?.connectingTo
+    const to = lc?.state?.connectingTo
+    if (!g || (to !== 'input' && to !== 'output')) return null
     const want = to === 'input' ? 'in' : 'out'
     const fits = (node, slot) => lc.renderLinks.some((rl) =>
       to === 'input' ? rl.canConnectToInput?.(node, slot) : rl.canConnectToOutput?.(node, slot)
     )
+    const slotOf = (el) => {
+      const m = /^(.+)-(in|out)-(\d+)$/.exec(el.getAttribute('data-slot-key') ?? '')
+      if (!m || m[2] !== want) return null
+      const node = g.getNodeById(m[1]) ?? g.getNodeById(Number(m[1]))
+      const slot = node && (to === 'input' ? node.inputs : node.outputs)?.[+m[3]]
+      return slot && fits(node, slot) ? { node, slot } : null
+    }
     let slotEl = null, nodeEl = null
     for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
       slotEl ??= el.closest?.('[data-slot-key]')
       nodeEl ??= el.closest?.('[data-node-id]')
       if (nodeEl) break
     }
-    let snap = null
-    const m = slotEl && /^(.+)-(in|out)-(\d+)$/.exec(slotEl.getAttribute('data-slot-key') ?? '')
-    if (m && m[2] === want) {
-      const node = g?.getNodeById(m[1]) ?? g?.getNodeById(Number(m[1]))
-      const slot = node && (to === 'input' ? node.inputs : node.outputs)?.[+m[3]]
-      if (slot && fits(node, slot)) snap = elCentre(slotEl)
+    if (slotEl && slotOf(slotEl)) return slotEl
+    const hoverId = nodeEl?.getAttribute('data-node-id')
+    if (!hoverId && !global) return null
+    // driveSnap runs on EVERY pointermove, so the per-move scan stays scoped to
+    // the hovered node's dots. The release scan is once per drag and adds the
+    // 20px aim ring around ANY node's dot (a release just off the boundary, left
+    // of the node, still lands on the pin).
+    const dots = hoverId && !global
+      ? document.querySelectorAll(`[data-slot-key^="${hoverId}-"]`)
+      : document.querySelectorAll('[data-slot-key]')
+    let aim = null, aimD = 400
+    let free = null, freeD = Infinity
+    let occ = null, occD = Infinity
+    for (const el of dots) {
+      const r = el.getBoundingClientRect()
+      if (!r.width) continue
+      const t = slotOf(el)
+      if (!t) continue
+      const cx = r.x + r.width / 2, cy = r.y + r.height / 2
+      const d = (e.clientX - cx) ** 2 + (e.clientY - cy) ** 2
+      if (d < aimD) { aimD = d; aim = el }
+      if (String(t.node.id) !== hoverId) continue
+      const isFree = to === 'input' ? t.slot.link == null : !t.slot.links?.length
+      if (isFree && d < freeD) { freeD = d; free = el }
+      else if (!isFree && d < occD) { occD = d; occ = el }
     }
-    if (!snap && nodeEl) {
-      const nid = nodeEl.getAttribute('data-node-id')
-      const node = g?.getNodeById(nid) ?? g?.getNodeById(Number(nid))
-      const slots = node && (to === 'input' ? node.inputs : node.outputs)
-      let pick = -1
-      for (let j = 0; slots && j < slots.length; j++) {
-        if (!fits(node, slots[j])) continue
-        if (pick < 0) pick = j
-        const free = to === 'input' ? slots[j].link == null : !slots[j].links?.length
-        if (free) { pick = j; break }
-      }
-      if (pick >= 0) {
-        const el = document.querySelector(`[data-slot-key="${node.id}-${want}-${pick}"]`)
-        if (el) snap = elCentre(el)
-        else {
-          const p = node.getConnectionPos(to === 'input', pick)
-          if (p) snap = [p[0], p[1]]
-        }
-      }
-    }
-    const pt = snap ?? graphPt(e)
+    return aim ?? free ?? occ
+  }
+
+  // Snap the in-flight preview like the Vue session would: pullTarget's pick, or
+  // the pointer itself when nothing fits -- which is also what keeps the preview
+  // moving over node DOM.
+  const driveSnap = (e) => {
+    const lc = app.canvas?.linkConnector
+    if (!lc?.isConnecting || !lc.renderLinks?.length) return
+    const tgt = pullTarget(e)
+    const pt = tgt ? elCentre(tgt) : graphPt(e)
     const cur = lc.state.snapLinksPos
     if (!cur || cur[0] !== pt[0] || cur[1] !== pt[1]) {
       lc.state.snapLinksPos = [pt[0], pt[1]]
-      g?.setDirtyCanvas(true, true)
+      activeGraph(app)?.setDirtyCanvas(true, true)
     }
   }
 
@@ -703,37 +723,21 @@ export function installGestures(app, active) {
           // legacy getNodeOnPos misses (measured: a drop dead on the pin fell through
           // to dropOnNothing and the search box kept the connector alive). The
           // [data-slot-key] element is not in the hit element's ancestry either
-          // (separate layer), so resolve by PROXIMITY: nearest keyed slot within
-          // 20px of the drop. Legacy dropLinks stays the fallback and still handles
-          // gates, reroutes, node bodies, and release-on-empty.
+          // (separate layer), so resolve by PROXIMITY with the same pullTarget the
+          // preview snapped to. Legacy dropLinks stays the fallback and still
+          // handles gates, reroutes, and release-on-empty.
+          const tgt = pullTarget(e, true)
           let connected = false
-          let slotEl = null, bd = 400
-          for (const el of document.querySelectorAll('[data-slot-key]')) {
-            const r = el.getBoundingClientRect()
-            if (!r.width) continue
-            const dx = e.clientX - (r.x + r.width / 2)
-            const dy = e.clientY - (r.y + r.height / 2)
-            const d = dx * dx + dy * dy
-            if (d < bd) { bd = d; slotEl = el }
-          }
-          const m = slotEl && /^(.+)-(in|out)-(\d+)$/.exec(slotEl.getAttribute('data-slot-key') ?? '')
-          if (m) {
+          if (tgt) {
+            const m = /^(.+)-(in|out)-(\d+)$/.exec(tgt.getAttribute('data-slot-key') ?? '')
             const node = g.getNodeById(m[1]) ?? g.getNodeById(Number(m[1]))
-            if (node && m[2] === 'in' && lc.state?.connectingTo === 'input') {
-              const input = node.inputs?.[+m[3]]
-              for (const rl of lc.renderLinks) {
-                if (input && rl.canConnectToInput?.(node, input)) {
-                  rl.connectToInput(node, input, lc.events)
-                  connected = true
-                }
-              }
-            } else if (node && m[2] === 'out' && lc.state?.connectingTo === 'output') {
-              const output = node.outputs?.[+m[3]]
-              for (const rl of lc.renderLinks) {
-                if (output && rl.canConnectToOutput?.(node, output)) {
-                  rl.connectToOutput(node, output, lc.events)
-                  connected = true
-                }
+            const to = lc.state?.connectingTo
+            const slot = node?.[to === 'input' ? 'inputs' : 'outputs']?.[+m[3]]
+            for (const rl of lc.renderLinks) {
+              if (to === 'input' ? rl.canConnectToInput?.(node, slot) : rl.canConnectToOutput?.(node, slot)) {
+                if (to === 'input') rl.connectToInput(node, slot, lc.events)
+                else rl.connectToOutput(node, slot, lc.events)
+                connected = true
               }
             }
           }

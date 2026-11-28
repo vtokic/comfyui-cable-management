@@ -229,7 +229,8 @@ export function combPass(graph, canvas) {
     }
   }
   const wired = (r) => {
-    for (const id of r.linkIds ?? []) if (graph._links?.has?.(Number(id))) return true
+    // 1.59 renamed graph._links -> graph.links; getLink is the version-stable read.
+    for (const id of r.linkIds ?? []) if (graph.getLink ? graph.getLink(id) : graph._links?.has?.(Number(id))) return true
     return (r.floatingLinkIds?.size ?? 0) > 0
   }
   for (let i = recs.length - 1; i >= 0; i--) {
@@ -942,11 +943,18 @@ function drawGate(ctx, graph, comb, which, sel, canvas) {
     ctx.lineWidth = 1.5
     ctx.stroke()
   }
+  // Selection parity: core lights the whole wire #FFF through reroutes, but the
+  // gate body paints over the fan, so a highlighted lane would die at the gate
+  // edge. A pin joins the highlight when a link riding its lane is in core's
+  // selection set -- the same set that turns the wire white.
+  const hl = canvas?.highlighted_links
+  const hlOn = !!hl && Object.keys(hl).length > 0
   comb.lanes.forEach((l, i) => {
     const t = graph.reroutes?.get?.(l[which])
     let dim = false
+    let hot = false
+    const ends = drag || hlOn ? laneEnds(graph, l) : null
     if (drag) {
-      const ends = laneEnds(graph, l)
       const carried = ends.links[0]?.type ?? ends.parked[0]?.type ?? ends.hanging[0]?.type ?? null
       if (which === 'out') {
         dim = drag.to !== 'output' || !typeMatch(carried, drag.type)
@@ -962,11 +970,13 @@ function drawGate(ctx, graph, comb, which, sel, canvas) {
         dim = true
       }
       if (dim && l[which] === drag.fromRid) dim = false
+    } else if (hlOn) {
+      for (const lk of ends.links) if (hl[lk.id]) { hot = true; break }
     }
     ctx.globalAlpha = dim ? 0.4 : 1
     ctx.beginPath()
     ctx.arc(g.pinX, g.pinY(i), 4, 0, Math.PI * 2)
-    ctx.fillStyle = t?._colour ?? canvas?.default_link_color ?? '#999'
+    ctx.fillStyle = hot ? '#FFF' : t?._colour ?? canvas?.default_link_color ?? '#999'
     ctx.fill()
     ctx.strokeStyle = body
     ctx.lineWidth = 1
@@ -1106,7 +1116,7 @@ export function drawGates(ctx, graph, canvas) {
 // ---- programmatic API (PoC; gesture layer comes later) -------------------------
 
 function enroll(graph, comb, linkId) {
-  const link = graph._links.get(Number(linkId))
+  const link = graph.getLink ? graph.getLink(Number(linkId)) : graph._links?.get?.(Number(linkId))
   if (!link) return false
   // Two inserts before the final segment chain source -> in -> out -> target.
   const tIn = mint(graph, link)
